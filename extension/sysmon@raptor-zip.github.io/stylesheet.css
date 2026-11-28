@@ -59,21 +59,15 @@
     background-color: rgba(255, 255, 255, 0.15);
     border-radius: 4px;
     height: 8px;
-    width: 300px;
+    color: #62a0ea;
 }
 
-.sysmon-bar-fill {
-    background-color: #62a0ea;
-    border-radius: 4px;
-    height: 8px;
+.sysmon-bar-track.sysmon-warn {
+    color: #f5c211;
 }
 
-.sysmon-bar-fill.sysmon-warn {
-    background-color: #f5c211;
-}
-
-.sysmon-bar-fill.sysmon-crit {
-    background-color: #ff7b63;
+.sysmon-bar-track.sysmon-crit {
+    color: #ff7b63;
 }
 
 /* コア別メーター ----------------------------------------------------- */

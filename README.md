@@ -1,16 +1,16 @@
 # Sysmon — GNOME Shell indicator
 
-A compressed btop in the GNOME top bar. The panel shows three compact percentages:
+A compressed btop in the GNOME top bar. The panel shows compact percentages:
 
 ```
-                    CPU 23%  MEM 41%  GPU 12%
+                    CPU 23%  MEM 41%  GPU 12%  AMD 8%
 ```
 
 Click it for the breakdown: per-core meters, memory and swap, disk and network
-throughput, temperatures and fans, the dGPU, and the six processes eating the most
-CPU, memory, or GPU (the header toggles). The GPU tab lists graphics and compute
-processes with their PID, GPU utilisation, and VRAM usage. Unsupported readings
-are shown as `--`, rather than zero.
+throughput, temperatures and fans, NVIDIA and AMD graphics, and the six processes
+using the most CPU, memory, or NVIDIA GPU (the header toggles). The GPU tab lists
+NVIDIA graphics and compute processes with their PID, GPU utilisation, and VRAM
+usage. Unsupported readings are shown as `--`.
 
 Hover over a process row (or focus it with the keyboard) to see its full working
 directory, then click or press Enter to open that folder in the default file
@@ -84,6 +84,21 @@ GPUs that never runtime-suspend, such as the integrated GB10 in a DGX Spark, are
 always `active` and are queried every sample. The GB10 shares system memory, so
 `nvidia-smi` reports no VRAM total and the VRAM figures show `--`.
 
+### AMD Radeon graphics
+
+With the Linux `amdgpu` driver, the menu shows utilisation, VRAM use, GTT
+(system memory managed by the graphics driver), and temperature where available.
+On integrated Radeon GPUs such as the 780M, the VRAM shown here is reserved system RAM.
+
+To see the same readings in a terminal, run:
+
+```bash
+~/.local/bin/sysmon-collect --amd-gpu
+watch -n 2 ~/.local/bin/sysmon-collect --amd-gpu
+```
+
+For AMD per-process statistics and live graphs, use [amdgpu_top](https://github.com/Umio-Yasuno/amdgpu_top).
+
 ## Requirements
 
 - GNOME Shell 42, 45, or 46. Used on Ubuntu 22.04 (GNOME 42, X11, x86_64) and
@@ -156,14 +171,14 @@ gnome-extensions list --enabled | grep -F sysmon@raptor-zip.github.io
 
 ## What you get
 
-- **Panel**: `CPU <pct> MEM <pct> GPU <pct>`
+- **Panel**: `CPU <pct> MEM <pct> GPU <pct>`, plus `AMD <pct>` when Radeon graphics are detected
   - Yellow at 70%, bold red at 90%, each number coloured on its own
   - Dimmed when the cache stops updating — your cue that the collector died
 - **Menu**
   - CPU: overall meter, load average, average clock, package temperature, fan RPM,
     and a per-core meter strip
   - Memory: used / total with cache and available; swap only when the machine has any
-  - GPU: utilisation, VRAM, temperature, power — or `サスペンド中`
+  - GPU: utilisation, VRAM and temperature, NVIDIA power readings, AMD GTT usage, and suspend status
   - Disk read/write and network down/up, as rates over the last interval
   - Mounted filesystems: usage and free space
   - Top 6 processes by CPU, memory, or GPU (GPU utilisation / VRAM). Interpreted processes get the script name

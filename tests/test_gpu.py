@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -76,6 +77,53 @@ class GpuTests(unittest.TestCase):
                              subprocess.CompletedProcess([], 0, 'NVIDIA GPU, 0, 0, 1024, 45, 8')), \
                 patch.object(self.gpu, '_processes', return_value=[]):
             self.assertEqual(self.gpu.sample()['mem_pct'], 0)
+
+
+class AmdGpuTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dev = self.root / '0000:07:00.0'
+        self.write('device', '0x15bf')
+        self.write('revision', '0xc2')
+        (self.dev / 'driver').symlink_to(self.root / 'amdgpu')
+        for card in ('card1', 'card1-eDP-1', 'renderD128'):
+            path = self.root / card
+            path.mkdir()
+            (path / 'device').symlink_to(self.dev)
+        self.gpu = collector.AmdGpuSampler(str(self.root), str(self.root / 'missing.ids'))
+
+    def write(self, path, value):
+        file = self.dev / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(value)
+
+    def test_discovers_only_card_and_reads_available_metrics(self):
+        self.write('gpu_busy_percent', '100')
+        self.write('mem_info_vram_used', '0')
+        self.write('mem_info_vram_total', '536870912')
+        self.write('mem_info_gtt_used', '123456')
+        self.write('hwmon/hwmon9/temp1_input', '57500')
+
+        gpu, = self.gpu.sample()
+        self.assertEqual(gpu, {
+            'present': True, 'state': 'active', 'name': 'Radeon 780M',
+            'pci': '0000:07:00.0', 'util': 100, 'mem_used': 0,
+            'mem_total': 536870912, 'gtt_used': 123456, 'temp': 57.5,
+        })
+
+    def test_unavailable_readings_and_suspended_device(self):
+        self.write('gpu_busy_percent', '65535')
+        gpu, = self.gpu.sample()
+        self.assertIsNone(gpu['util'])
+        self.assertIsNone(gpu['temp'])
+
+        self.write('power/runtime_status', 'suspended')
+        with patch.object(collector, 'read_int') as read_int:
+            gpu, = self.gpu.sample()
+            self.assertEqual(gpu['state'], 'suspended')
+            read_int.assert_not_called()
 
 
 if __name__ == '__main__':

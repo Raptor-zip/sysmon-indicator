@@ -11,6 +11,7 @@ CPU 使用率のような「前回との差分」が要る値があるので、�
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -459,6 +460,81 @@ class GpuSampler:
         }
 
 
+class AmdGpuSampler:
+    """DRM の AMD GPU を検出し、sysfs の値を追加権限なしで読む。"""
+
+    def __init__(self, drm_dir='/sys/class/drm', ids_path='/usr/share/libdrm/amdgpu.ids'):
+        names = {}
+        for line in (read_text(ids_path) or '').splitlines():
+            parts = [part.strip() for part in line.split(',', 2)]
+            if len(parts) == 3 and not line.startswith('#'):
+                device, revision, name = parts
+                names[(device.lower(), revision.lower())] = fix_utf8(name)
+        # 古い libdrm の ID 表には Ryzen 7 7840HS の内蔵 GPU が載っていない。
+        names.setdefault(('15bf', 'c2'), 'AMD Radeon 780M')
+
+        self._devices = []
+        for card in sorted(glob.glob(os.path.join(drm_dir, 'card*'))):
+            if not re.fullmatch(r'card\d+', os.path.basename(card)):
+                continue
+            dev = os.path.realpath(os.path.join(card, 'device'))
+            driver = os.path.join(dev, 'driver')
+            if os.path.basename(os.path.realpath(driver)) != 'amdgpu':
+                continue
+            device = (read_text(os.path.join(dev, 'device')) or '').strip().lower()
+            revision = (read_text(os.path.join(dev, 'revision')) or '').strip().lower()
+            name = names.get((device[2:], revision[2:]), 'AMD GPU')
+            if name.startswith('AMD Radeon '):
+                name = name[4:]
+            self._devices.append((dev, name))
+
+    def sample(self):
+        return [self._sample_device(dev, name) for dev, name in self._devices]
+
+    @staticmethod
+    def _sample_device(dev, name):
+        status = (read_text(os.path.join(dev, 'power', 'runtime_status')) or '').strip()
+        result = {'present': True, 'state': 'active', 'name': name,
+                  'pci': os.path.basename(dev)}
+        if status in ('suspended', 'suspending', 'resuming'):
+            result['state'] = status
+            return result
+
+        used = read_int(os.path.join(dev, 'mem_info_vram_used'))
+        total = read_int(os.path.join(dev, 'mem_info_vram_total'))
+        gtt = read_int(os.path.join(dev, 'mem_info_gtt_used'))
+        util = read_int(os.path.join(dev, 'gpu_busy_percent'))
+        hwmon = next(iter(sorted(glob.glob(os.path.join(dev, 'hwmon', 'hwmon*')))), None)
+        temp = read_int(os.path.join(hwmon, 'temp1_input')) if hwmon else None
+        result.update(util=util if util is not None and 0 <= util <= 100 else None,
+                      mem_used=used, mem_total=total, gtt_used=gtt,
+                      temp=temp / 1000 if temp is not None else None)
+        return result
+
+
+def print_amd_gpus():
+    gpus = AmdGpuSampler().sample()
+    if not gpus:
+        print('No AMD GPUs using the amdgpu driver were found.', file=sys.stderr)
+        return 1
+
+    def fmt(value, scale, unit):
+        return '--' if value is None else f'{value / scale:.0f}{unit}'
+
+    print(f'{"GPU (PCI address)":<42} {"Load":>5} {"VRAM used / total":>21}'
+          f' {"GTT used":>9} {"Temp":>5}  State')
+    for gpu in gpus:
+        name = f"{gpu['name']} ({gpu['pci']})"
+        util = fmt(gpu.get('util'), 1, '%')
+        used = fmt(gpu.get('mem_used'), 1024 ** 2, ' MiB')
+        total = fmt(gpu.get('mem_total'), 1024 ** 2, ' MiB')
+        mem = f'{used} / {total}'
+        gtt = fmt(gpu.get('gtt_used'), 1024 ** 2, ' MiB')
+        temp = fmt(gpu.get('temp'), 1, '°C')
+        print(f"{name:<42} {util:>5} {mem:>21} {gtt:>9} {temp:>5}  {gpu['state']}")
+    return 0
+
+
 def default_iface():
     """デフォルトルートの出口インターフェース名（無ければ None）。"""
     raw = read_text('/proc/net/route') or ''
@@ -655,6 +731,7 @@ class Collector:
         self.procs = ProcSampler()
         self.rates = RateSampler()
         self.gpu = GpuSampler()
+        self.amd_gpu = AmdGpuSampler()
         self.thermal = ThermalSampler()
         self._last = None
         self._fs_at = 0.0
@@ -685,6 +762,7 @@ class Collector:
             'thermal': self.thermal.sample(now),
             'procs': self.procs.sample(dt),
             'gpu': self.gpu.sample(),
+            'amd_gpus': self.amd_gpu.sample(),
             'hostname': os.uname().nodename,
         }
         payload['uptime'] = cpu.pop('uptime', None)
@@ -717,6 +795,9 @@ class Collector:
 
 
 def main(argv):
+    if argv[1:] == ['--amd-gpu']:
+        return print_amd_gpus()
+
     interval = DEFAULT_INTERVAL
     once = False
     args = argv[1:]
@@ -732,6 +813,7 @@ def main(argv):
         elif arg in ('-h', '--help'):
             print(__doc__)
             print('usage: sysmon-collect [--interval SECONDS] [--once]')
+            print('       sysmon-collect --amd-gpu')
             return 0
         else:
             print('unknown argument: %s' % arg, file=sys.stderr)

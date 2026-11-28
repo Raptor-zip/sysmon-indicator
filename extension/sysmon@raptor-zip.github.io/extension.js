@@ -149,26 +149,12 @@ class MeterRow extends PopupMenu.PopupBaseMenuItem {
         header.add_child(this._title);
         header.add_child(this._value);
 
-        this._track = new St.Widget({
+        this._ratio = 0;
+        this._track = new St.DrawingArea({
             style_class: 'sysmon-bar-track',
-            layout_manager: new Clutter.BinLayout(),
             x_expand: true,
         });
-        // 塗りは BoxLayout 越しに入れて必ず左端から伸ばす
-        // （BinLayout に直接入れると幅を指定した子が中央に寄る）
-        const fillBox = new St.BoxLayout({
-            x_expand: true,
-            y_expand: true,
-            x_align: Clutter.ActorAlign.FILL,
-            y_align: Clutter.ActorAlign.FILL,
-        });
-        this._fill = new St.Widget({
-            style_class: 'sysmon-bar-fill',
-            x_expand: false,
-            y_expand: true,
-        });
-        fillBox.add_child(this._fill);
-        this._track.add_child(fillBox);
+        this._track.connect('repaint', area => this._paintFill(area));
 
         this._sub = new St.Label({ style_class: 'sysmon-row-sub' });
         this._sub.clutter_text.ellipsize = Pango.EllipsizeMode.END;
@@ -183,6 +169,25 @@ class MeterRow extends PopupMenu.PopupBaseMenuItem {
         this._title.text = text;
     }
 
+    _paintFill(area) {
+        const [width, height] = area.get_surface_size();
+        if (this._ratio === 0 || width <= 0 || height <= 0)
+            return;
+
+        const fill = Math.min(width, Math.max(width * this._ratio, 3));
+        const radius = Math.min(height / 2, fill / 2);
+        const { red, green, blue, alpha } = area.get_theme_node().get_foreground_color();
+        const cr = area.get_context();
+        cr.setSourceRGBA(red / 255, green / 255, blue / 255, alpha / 255);
+        cr.arc(fill - radius, radius, radius, -Math.PI / 2, 0);
+        cr.arc(fill - radius, height - radius, radius, 0, Math.PI / 2);
+        cr.arc(radius, height - radius, radius, Math.PI / 2, Math.PI);
+        cr.arc(radius, radius, radius, Math.PI, 3 * Math.PI / 2);
+        cr.closePath();
+        cr.fill();
+        cr.$dispose();
+    }
+
     update(pct, valueText, subtitle) {
         const cls = severityClass(pct);
 
@@ -190,10 +195,9 @@ class MeterRow extends PopupMenu.PopupBaseMenuItem {
             ? valueText : formatPct(pct);
         this._value.style_class = `sysmon-row-value ${cls}`.trim();
 
-        const ratio = isNum(pct) ? Math.max(0, Math.min(100, pct)) : 0;
-        // トラック幅は stylesheet.css で 300px 固定なので割合をそのまま px に換算
-        this._fill.style = `width: ${Math.max(ratio * 3, ratio > 0 ? 3 : 0)}px;`;
-        this._fill.style_class = `sysmon-bar-fill ${cls}`.trim();
+        this._ratio = isNum(pct) ? Math.max(0, Math.min(100, pct)) / 100 : 0;
+        this._track.style_class = `sysmon-bar-track ${cls}`.trim();
+        this._track.queue_repaint();
 
         this._sub.text = subtitle || '';
         this._sub.visible = !!subtitle;
@@ -451,9 +455,14 @@ class SysmonIndicator extends PanelMenu.Button {
             y_align: Clutter.ActorAlign.CENTER,
             style_class: 'sysmon-panel-label',
         });
+        this._amdLabel = new St.Label({
+            y_align: Clutter.ActorAlign.CENTER,
+            style_class: 'sysmon-panel-label',
+        });
         panel.add_child(this._cpuLabel);
         panel.add_child(this._memLabel);
         panel.add_child(this._gpuLabel);
+        panel.add_child(this._amdLabel);
         this.add_child(panel);
 
         this._buildMenu();
@@ -483,6 +492,7 @@ class SysmonIndicator extends PanelMenu.Button {
 
         this._gpuRow = new MeterRow('GPU');
         this.menu.addMenuItem(this._gpuRow);
+        this._amdRows = [];
 
         this._ioRow = new InfoRow();
         this.menu.addMenuItem(this._ioRow);
@@ -614,9 +624,15 @@ class SysmonIndicator extends PanelMenu.Button {
 
         const gpu = (data && data.gpu) || {};
         const gpuPct = gpu.state === 'suspended' ? 0 : gpu.util;
+        const amdGpus = data?.amd_gpus || [];
+        const amdPcts = amdGpus.map(device => device.state === 'suspended' ? 0 : device.util);
+        const amdSeverity = severityClass(Math.max(...amdPcts.filter(isNum)));
         this._cpuLabel.text = `CPU ${formatPct(cpu.pct)}`;
         this._memLabel.text = `MEM ${formatPct(mem.pct)}`;
         this._gpuLabel.text = `GPU ${formatPct(gpuPct)}`;
+        this._gpuLabel.visible = !!gpu.present || amdGpus.length === 0;
+        this._amdLabel.visible = amdGpus.length > 0;
+        this._amdLabel.text = `AMD ${amdPcts.map(pct => formatPct(pct)).join(' / ')}`;
 
         const dim = stale ? ' sysmon-stale' : '';
         this._cpuLabel.style_class =
@@ -625,6 +641,7 @@ class SysmonIndicator extends PanelMenu.Button {
             `sysmon-panel-label ${severityClass(mem.pct)}${dim}`.trim();
         this._gpuLabel.style_class =
             `sysmon-panel-label ${severityClass(gpuPct)}${dim}`.trim();
+        this._amdLabel.style_class = `sysmon-panel-label ${amdSeverity}${dim}`.trim();
     }
 
     _renderCpu(data) {
@@ -668,32 +685,46 @@ class SysmonIndicator extends PanelMenu.Button {
     }
 
     _renderGpu(data) {
-        const gpu = data.gpu;
+        this._renderGpuRow(this._gpuRow, data.gpu);
+        const amdGpus = data.amd_gpus || [];
+        while (this._amdRows.length > amdGpus.length)
+            this._amdRows.pop().destroy();
+        const index = this.menu.box.get_children().indexOf(this._gpuRow) + 1;
+        while (this._amdRows.length < amdGpus.length) {
+            const row = new MeterRow('AMD GPU');
+            this.menu.addMenuItem(row, index + this._amdRows.length);
+            this._amdRows.push(row);
+        }
+        this._amdRows.forEach((row, i) => this._renderGpuRow(row, amdGpus[i]));
+    }
+
+    _renderGpuRow(row, gpu) {
         if (!gpu || !gpu.present) {
-            this._gpuRow.visible = false;
+            row.visible = false;
             return;
         }
-        this._gpuRow.visible = true;
+        row.visible = true;
+        row.setTitle(gpu.name ? `GPU（${gpu.name}）` : 'GPU');
 
         if (gpu.state !== 'active') {
             // 眠っている dGPU は起こさない。詳しく見たいときは何かで使えば起きる
             const state = gpu.state === 'suspended' ? 'サスペンド中' : gpu.state;
-            this._gpuRow.setTitle('GPU');
-            this._gpuRow.update(null, state, '使用中でないため未計測');
+            row.update(null, state, '');
             return;
         }
 
-        this._gpuRow.setTitle(gpu.name ? `GPU（${gpu.name}）` : 'GPU');
         const parts = [];
         if (isNum(gpu.mem_used) && isNum(gpu.mem_total)) {
             parts.push(`VRAM ${formatBytes(gpu.mem_used)} / ${formatBytes(gpu.mem_total)}` +
                 (isNum(gpu.mem_pct) ? `（${formatPct(gpu.mem_pct)}）` : ''));
         }
+        if (isNum(gpu.gtt_used))
+            parts.push(`GTT ${formatBytes(gpu.gtt_used)}`);
         if (isNum(gpu.temp))
             parts.push(`${Math.round(gpu.temp)}°C`);
         if (isNum(gpu.power))
             parts.push(`${gpu.power.toFixed(0)}W`);
-        this._gpuRow.update(gpu.util, formatPct(gpu.util), parts.join('  ·  '));
+        row.update(gpu.util, formatPct(gpu.util), parts.join('  ·  '));
     }
 
     _renderIo(data) {
@@ -719,11 +750,11 @@ class SysmonIndicator extends PanelMenu.Button {
         const showGpu = this._sortBy === 'gpu';
         const list = (showGpu ? gpu.processes :
             (this._sortBy === 'mem' ? procs.by_mem : procs.by_cpu)) || [];
-        this._procTitle.text = showGpu ? 'GPUプロセス' : '上位プロセス';
+        this._procTitle.text = showGpu ? 'NVIDIA プロセス' : '上位プロセス';
         let message = '';
         if (showGpu) {
             if (!gpu.present)
-                message = '対応するGPUがありません';
+                message = '対応する NVIDIA GPU がありません';
             else if (gpu.state === 'suspended')
                 message = 'GPUはサスペンド中です';
             else if (gpu.state !== 'active' || !Array.isArray(gpu.processes))
