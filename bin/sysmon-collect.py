@@ -512,6 +512,113 @@ class AmdGpuSampler:
         return result
 
 
+class AmdGpuProcesses:
+    """DRM クライアントの使用時間の差分を GPU・PID ごとに集計する。"""
+
+    REFRESH_NS = 5_000_000_000
+
+    def __init__(self, proc_dir='/proc'):
+        self._proc_dir = proc_dir
+        self._devices = set()
+        self._at = None
+        self._previous = {}
+        self._rows = {}
+
+    @staticmethod
+    def _number(fields, key, unit=''):
+        parts = fields.get(key, '').split()
+        if len(parts) != (2 if unit else 1) or (unit and parts[1] != unit):
+            return None
+        return int(parts[0]) if parts[0].isascii() and parts[0].isdigit() else None
+
+    def _clients(self, devices):
+        seen = set()
+        pids = sorted(int(pid) for pid in os.listdir(self._proc_dir) if pid.isdigit())
+        for pid in pids:
+            proc = os.path.join(self._proc_dir, str(pid))
+            try:
+                fds = os.listdir(os.path.join(proc, 'fd'))
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(os.path.join(proc, 'fd', fd))
+                except OSError:
+                    continue
+                if not target.startswith('/dev/dri/'):
+                    continue
+                raw = read_text(os.path.join(proc, 'fdinfo', fd)) or ''
+                fields = {key: value.strip() for key, sep, value in
+                          (line.partition(':') for line in raw.splitlines()) if sep}
+                pci = fields.get('drm-pdev')
+                client = self._number(fields, 'drm-client-id')
+                if fields.get('drm-driver') != 'amdgpu' or pci not in devices or client is None:
+                    continue
+                key = (pci, client)
+                if key not in seen:
+                    seen.add(key)
+                    yield pci, client, pid, fields
+
+    def _sample(self, devices, now):
+        rows = {pci: {} for pci in devices}
+        current = {}
+        elapsed = now - self._at if self._at is not None else 0
+        for pci, client, pid, fields in self._clients(devices):
+            key = (pci, client, pid)
+            prev = self._previous.get(key, {})
+            current[key] = counters = {}
+            row = rows[pci].setdefault(pid, {'pid': pid, 'engines': {}, 'vram': None})
+            for field in fields:
+                if not field.startswith('drm-engine-') or field.startswith('drm-engine-capacity-'):
+                    continue
+                busy = self._number(fields, field, 'ns')
+                if busy is None:
+                    continue
+                counters[field] = max(busy, prev.get(field, 0))
+                if elapsed > 0 and field in prev:
+                    engine = field[len('drm-engine-'):]
+                    capacity = self._number(fields, 'drm-engine-capacity-' + engine) or 1
+                    pct = (counters[field] - prev[field]) * 100 / elapsed / capacity
+                    row['engines'][engine] = row['engines'].get(engine, 0) + pct
+            vram = self._number(fields, 'drm-total-vram', 'KiB')
+            if vram is None:
+                vram = self._number(fields, 'drm-memory-vram', 'KiB')
+            if vram is not None:
+                row['vram'] = (row['vram'] or 0) + vram * 1024
+
+        self._previous = current
+        result = {}
+        for pci, processes in rows.items():
+            for row in processes.values():
+                engines = row.pop('engines')
+                # エンジンは並列動作するので、各エンジンのうち最も高い使用率を表示する。
+                row['gpu'] = round(min(100, max(engines.values())), 1) if engines else None
+            top = sorted(processes.values(),
+                         key=lambda row: (row['gpu'] or 0, row['vram'] or 0),
+                         reverse=True)[:TOP_N]
+            for row in top:
+                pid = row['pid']
+                name = read_text(os.path.join(self._proc_dir, str(pid), 'comm'))
+                name = fix_utf8(name.strip()) if name else '?'
+                row.update(name=name, label=ProcSampler._refine_name(pid, name),
+                           cwd=read_proc_cwd(pid))
+            result[pci] = top
+        return result
+
+    def update(self, gpus):
+        devices = {gpu['pci'] for gpu in gpus if gpu['state'] == 'active'}
+        now = time.monotonic_ns()
+        if devices != self._devices or (devices and self._at is not None
+                                        and now - self._at >= self.REFRESH_NS):
+            self._rows = self._sample(devices, now) if devices else {}
+            self._devices, self._at = devices, now
+            if not devices:
+                self._previous = {}
+        for gpu in gpus:
+            if gpu['state'] == 'active':
+                gpu['processes'] = self._rows[gpu['pci']]
+
+
 def print_amd_gpus():
     gpus = AmdGpuSampler().sample()
     if not gpus:
@@ -732,6 +839,7 @@ class Collector:
         self.rates = RateSampler()
         self.gpu = GpuSampler()
         self.amd_gpu = AmdGpuSampler()
+        self.amd_gpu_processes = AmdGpuProcesses()
         self.thermal = ThermalSampler()
         self._last = None
         self._fs_at = 0.0
@@ -750,6 +858,8 @@ class Collector:
             self._fs = read_filesystems()
             self._fs_at = now
 
+        amd_gpus = self.amd_gpu.sample()
+        self.amd_gpu_processes.update(amd_gpus)
         payload = {
             'ok': True,
             'sampled_at': now,
@@ -762,7 +872,7 @@ class Collector:
             'thermal': self.thermal.sample(now),
             'procs': self.procs.sample(dt),
             'gpu': self.gpu.sample(),
-            'amd_gpus': self.amd_gpu.sample(),
+            'amd_gpus': amd_gpus,
             'hostname': os.uname().nodename,
         }
         payload['uptime'] = cpu.pop('uptime', None)

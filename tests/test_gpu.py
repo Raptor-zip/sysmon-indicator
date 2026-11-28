@@ -126,5 +126,50 @@ class AmdGpuTests(unittest.TestCase):
             read_int.assert_not_called()
 
 
+class AmdGpuProcessTests(unittest.TestCase):
+    def test_groups_devices_and_deduplicates_clients_before_computing_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sampler = collector.AmdGpuProcesses(tmp)
+            first_gpu, second_gpu = '0000:07:00.0', '0000:08:00.0'
+            gpus = [{'pci': pci, 'state': 'active'} for pci in (first_gpu, second_gpu)]
+
+            def fdinfo(pid, fd, pci, client):
+                proc = root / str(pid)
+                for dirname in ('fd', 'fdinfo'):
+                    (proc / dirname).mkdir(parents=True, exist_ok=True)
+                (proc / 'comm').write_text('renderer')
+                (proc / 'fd' / fd).symlink_to('/dev/dri/renderD128')
+                return proc / 'fdinfo' / fd, (
+                    f'drm-driver: amdgpu\ndrm-pdev: {pci}\ndrm-client-id: {client}\n')
+
+            path, header = fdinfo(101, '8', first_gpu, 7)
+            duplicate, _ = fdinfo(101, '9', first_gpu, 7)
+            inherited, _ = fdinfo(102, '8', first_gpu, 7)
+            other_card, other_header = fdinfo(101, '10', second_gpu, 7)
+            for file in (path, duplicate, inherited):
+                file.write_text(header + 'drm-memory-vram: 32 KiB\ndrm-engine-gfx: 100 ns\n')
+            other_card.write_text(other_header + 'drm-total-vram: 0 KiB\n')
+
+            with patch.object(collector.time, 'monotonic_ns',
+                              side_effect=[0, 1, 5_000_000_000]), \
+                    patch.object(collector, 'read_proc_cwd', return_value='/demo'):
+                sampler.update(gpus)
+                initial = gpus[0]['processes']
+                self.assertIsNone(initial[0]['gpu'])
+                for file in (path, duplicate, inherited):
+                    file.write_text(header + 'drm-memory-vram: 32 KiB\n'
+                                    'drm-engine-gfx: 2000000100 ns\n'
+                                    'drm-engine-capacity-gfx: 2\n')
+                sampler.update(gpus)
+                self.assertIs(gpus[0]['processes'], initial)
+                sampler.update(gpus)
+
+            first, = gpus[0]['processes']
+            second, = gpus[1]['processes']
+            self.assertEqual((first['pid'], first['vram'], first['gpu']), (101, 32768, 20.0))
+            self.assertEqual((second['pid'], second['vram'], second['gpu']), (101, 0, None))
+
+
 if __name__ == '__main__':
     unittest.main()

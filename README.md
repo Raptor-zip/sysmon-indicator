@@ -8,9 +8,9 @@ A compressed btop in the GNOME top bar. The panel shows compact percentages:
 
 Click it for the breakdown: per-core meters, memory and swap, disk and network
 throughput, temperatures and fans, NVIDIA and AMD graphics, and the six processes
-using the most CPU, memory, or NVIDIA GPU (the header toggles). The GPU tab lists
-NVIDIA graphics and compute processes with their PID, GPU utilisation, and VRAM
-usage. Unsupported readings are shown as `--`.
+using the most CPU, memory, or GPU (the header toggles). The GPU tab groups
+processes by GPU and shows each PID, GPU utilisation, and VRAM usage. Unsupported
+readings are shown as `--`.
 
 Hover over a process row (or focus it with the keyboard) to see its full working
 directory, then click or press Enter to open that folder in the default file
@@ -89,6 +89,9 @@ always `active` and are queried every sample. The GB10 shares system memory, so
 With the Linux `amdgpu` driver, the menu shows utilisation, VRAM use, GTT
 (system memory managed by the graphics driver), and temperature where available.
 On integrated Radeon GPUs such as the 780M, the VRAM shown here is reserved system RAM.
+The GPU process list uses DRM `fdinfo` for processes the collector can read.
+AMD per-process utilisation is the busiest engine's average over the sampling
+window. The first sample can show VRAM before utilisation becomes available.
 
 To see the same readings in a terminal, run:
 
@@ -181,7 +184,7 @@ gnome-extensions list --enabled | grep -F sysmon@raptor-zip.github.io
   - GPU: utilisation, VRAM and temperature, NVIDIA power readings, AMD GTT usage, and suspend status
   - Disk read/write and network down/up, as rates over the last interval
   - Mounted filesystems: usage and free space
-  - Top 6 processes by CPU, memory, or GPU (GPU utilisation / VRAM). Interpreted processes get the script name
+  - Top 6 processes by CPU, memory, or GPU. With two GPUs, the GPU tab shows up to three processes per GPU. Interpreted processes get the script name
     appended (`python3 foo.py`, `node cli.js`) so a screen of `node` rows still tells
     you something
   - Uptime, process and thread counts, last sample time

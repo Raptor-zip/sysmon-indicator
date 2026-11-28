@@ -503,17 +503,9 @@ class SysmonIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this.menu.addMenuItem(this._buildProcHeader());
-        this._procMessage = new PopupMenu.PopupMenuItem('', {
-            reactive: false, can_focus: false, style_class: 'sysmon-status',
-        });
-        this._procMessage.visible = false;
-        this.menu.addMenuItem(this._procMessage);
-        this._procRows = [];
-        for (let i = 0; i < PROC_ROWS; i++) {
-            const row = new ProcRow();
-            this.menu.addMenuItem(row);
-            this._procRows.push(row);
-        }
+        this._procSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._procSection);
+        this._procGroups = [];
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -744,29 +736,55 @@ class SysmonIndicator extends PanelMenu.Button {
         })));
     }
 
+    _gpuProcGroups(data) {
+        const gpus = (data.amd_gpus || []).map(gpu => ({ gpu, name: gpu.name || 'AMD GPU' }));
+        if (data.gpu?.present)
+            gpus.unshift({ gpu: data.gpu, name: data.gpu.name || 'NVIDIA GPU' });
+        if (!gpus.length)
+            return [{ message: '対応する GPU がありません', list: [] }];
+
+        const limit = Math.max(1, Math.floor(PROC_ROWS / gpus.length));
+        return gpus.map(({ gpu, name }) => {
+            if (gpu.state === 'suspended')
+                return { message: `${name}  ·  サスペンド中`, list: [] };
+            if (gpu.state !== 'active' || !Array.isArray(gpu.processes))
+                return { message: `${name}  ·  プロセス情報を取得できません`, list: [] };
+            if (!gpu.processes.length)
+                return { message: `${name}  ·  表示できるプロセスがありません`, list: [] };
+            return { message: `${name}  ·  PID / GPU% / VRAM`, list: gpu.processes.slice(0, limit) };
+        });
+    }
+
     _renderProcs(data) {
         const procs = data.procs || {};
-        const gpu = data.gpu || {};
         const showGpu = this._sortBy === 'gpu';
-        const list = (showGpu ? gpu.processes :
-            (this._sortBy === 'mem' ? procs.by_mem : procs.by_cpu)) || [];
-        this._procTitle.text = showGpu ? 'NVIDIA プロセス' : '上位プロセス';
-        let message = '';
-        if (showGpu) {
-            if (!gpu.present)
-                message = '対応する NVIDIA GPU がありません';
-            else if (gpu.state === 'suspended')
-                message = 'GPUはサスペンド中です';
-            else if (gpu.state !== 'active' || !Array.isArray(gpu.processes))
-                message = 'GPUプロセス情報を取得できません';
-            else if (!list.length)
-                message = 'GPUを使用しているプロセスはありません';
-            else
-                message = 'PID / GPU% / VRAM（--: 取得不可）';
+        const groups = showGpu ? this._gpuProcGroups(data) : [{
+            message: '',
+            list: (this._sortBy === 'mem' ? procs.by_mem : procs.by_cpu) || [],
+        }];
+        this._procTitle.text = showGpu ? 'GPU別プロセス' : '上位プロセス';
+        while (this._procGroups.length > groups.length)
+            this._procGroups.pop().section.destroy();
+        while (this._procGroups.length < groups.length) {
+            const section = new PopupMenu.PopupMenuSection();
+            const header = new PopupMenu.PopupMenuItem('', {
+                reactive: false, can_focus: false, style_class: 'sysmon-status',
+            });
+            section.addMenuItem(header);
+            this._procSection.addMenuItem(section);
+            this._procGroups.push({ section, header, rows: [] });
         }
-        this._procMessage.label.text = message;
-        this._procMessage.visible = !!message;
-        this._procRows.forEach((row, i) => row.update(list[i], showGpu));
+        groups.forEach(({ message, list }, index) => {
+            const { section, header, rows } = this._procGroups[index];
+            header.label.text = message;
+            header.visible = !!message;
+            while (rows.length < list.length) {
+                const row = new ProcRow();
+                section.addMenuItem(row);
+                rows.push(row);
+            }
+            rows.forEach((row, i) => row.update(list[i], showGpu));
+        });
         this._syncSortButtons();
     }
 
