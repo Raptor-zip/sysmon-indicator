@@ -24,6 +24,25 @@
     font-weight: normal;
 }
 
+/* メニューの左右の余白 ---------------------------------------------- */
+
+.sysmon-menu .popup-menu-item {
+    padding-left: 12px;
+    padding-right: 12px;
+    spacing: 0;
+}
+
+/* GNOME のメニュー行が予約するチェックマークの幅を詰める。 */
+.sysmon-menu .popup-menu-ornament {
+    min-width: 0;
+    width: 0;
+}
+
+.sysmon-menu .popup-separator-menu-item {
+    margin-left: 0;
+    margin-right: 0;
+}
+
 /* メーター行 --------------------------------------------------------- */
 
 .sysmon-row {

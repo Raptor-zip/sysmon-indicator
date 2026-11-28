@@ -435,6 +435,7 @@ const SysmonIndicator = GObject.registerClass(
 class SysmonIndicator extends PanelMenu.Button {
     _init() {
         super._init(0.5, 'Sysmon', false);
+        this.menu.box.add_style_class_name('sysmon-menu');
 
         this._sortBy = 'cpu';
         this._lastSampledAt = null;
